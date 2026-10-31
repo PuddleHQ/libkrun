@@ -24,6 +24,8 @@ mod muxer_thread;
 mod muxer_thread;
 #[cfg(all(feature = "fuzzing", unix))]
 pub use self::muxer::fuzzing;
+#[cfg(all(feature = "fuzzing", unix))]
+pub use self::packet::fuzzing::vsock_tsi;
 #[allow(dead_code)]
 mod packet;
 mod proxy;

@@ -47,6 +47,8 @@ mod dirty_bitmap;
 // macOS development hosts. Production builds still include it only on Linux.
 #[cfg(all(not(feature = "tee"), any(target_os = "linux", all(test, unix))))]
 mod discard;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 #[cfg(not(feature = "tee"))]
 pub mod mem;
 pub mod memory_access;

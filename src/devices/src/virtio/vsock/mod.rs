@@ -22,6 +22,8 @@ mod muxer_thread;
 #[cfg(windows)]
 #[path = "muxer_thread_windows.rs"]
 mod muxer_thread;
+#[cfg(all(feature = "fuzzing", unix))]
+pub use self::muxer::fuzzing;
 #[allow(dead_code)]
 mod packet;
 mod proxy;

@@ -39,6 +39,9 @@ pub struct FsWorker<F: FileSystem + Sync + 'static> {
     shm_region: Option<VirtioShmRegion>,
     server: Server<F>,
     stop_fd: EventFd,
+    /// Set when a queue handler consumed the stop event between two descriptors. The event is
+    /// gone from `stop_fd` then, so the epoll loop must not wait for it again.
+    stop_requested: bool,
     exit_code: Arc<AtomicI32>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     map_sender: Option<Sender<WorkerMessage>>,
@@ -76,6 +79,7 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
             shm_region,
             server: Server::new(fs, session_options),
             stop_fd,
+            stop_requested: false,
             exit_code,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             map_sender,
@@ -113,6 +117,10 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
         );
 
         loop {
+            if self.stop_requested {
+                debug!("stopping worker thread");
+                break;
+            }
             let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
             match epoll.wait(epoll_events.len(), -1, epoll_events.as_mut_slice()) {
                 Ok(ev_cnt) => {
@@ -127,6 +135,9 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
                         break;
                     }
                     for event in &epoll_events[0..ev_cnt] {
+                        if self.stop_requested {
+                            break;
+                        }
                         let source = event.data();
                         let event_set = event.event_set();
                         match source {
@@ -209,11 +220,18 @@ impl<F: FileSystem + Sync + Send + 'static> FsWorker<F> {
         loop {
             // A FUSE operation is synchronous once consumed. Between descriptors, observe stop
             // before taking ownership of more guest work.
+            if self.stop_requested {
+                return true;
+            }
             match self.stop_fd.read() {
-                Ok(_) => return true,
+                Ok(_) => {
+                    self.stop_requested = true;
+                    return true;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => {
                     error!("failed to read virtio-fs stop event: {error}");
+                    self.stop_requested = true;
                     return true;
                 }
             }
@@ -409,6 +427,56 @@ mod tests {
             complete(Opcode::Forget as u32, ForgetIn { nlookup: 1 }.as_slice(), 0);
         assert_eq!(used_len, 0);
         assert!(reply.iter().all(|byte| *byte == 0xa5));
+    }
+
+    #[test]
+    fn a_stop_consumed_by_a_queue_handler_still_ends_the_worker() {
+        // A device reset writes the stop event while the worker is between a queue notification
+        // and its first descriptor: the queue handler consumes the event, so the epoll loop never
+        // sees it. The worker must still end, or the reset's join blocks the vCPU for good.
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let hpq = VirtQueue::new(GuestAddress(0), &mem, 8);
+        let req = VirtQueue::new(GuestAddress(0x4000), &mem, 8);
+        let stop = EventFd::new(EFD_NONBLOCK).unwrap();
+        let hpq_evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "test-fs".into()).unwrap();
+        let mut worker = FsWorker::new(
+            Arc::new(TestFs),
+            vec![hpq.create_queue(), req.create_queue()],
+            vec![
+                Arc::clone(&hpq_evt),
+                Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+            ],
+            interrupt,
+            mem.clone(),
+            None,
+            stop.try_clone().unwrap(),
+            Arc::new(AtomicI32::new(0)),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            None,
+            0,
+        );
+
+        hpq_evt.write(1).unwrap();
+        stop.write(1).unwrap();
+        worker.handle_event(HPQ_INDEX);
+        assert_eq!(
+            stop.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "the queue handler consumed the stop event"
+        );
+
+        let handle = worker.run();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = done_tx.send(handle.join().is_ok());
+        });
+        assert_eq!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "the worker ended after the stop its queue handler consumed"
+        );
     }
 
     #[test]
